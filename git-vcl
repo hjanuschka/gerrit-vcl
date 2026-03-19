@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# git-vcl: Virtual CL tool for Gerrit
+# Splits a single commit into multiple chained CLs based on .virtual-cls.json
+#
+# Install: copy to your PATH or symlink
+#   ln -s $(pwd)/git-vcl /usr/local/bin/git-vcl
+#
+# Then use as: git vcl <command>
+
+SPEC_FILE=".virtual-cls.json"
+
+usage() {
+  cat <<EOF
+git-vcl - Virtual CLs for Gerrit
+
+Split a single commit into multiple chained Gerrit CLs for review,
+while keeping a single commit for development.
+
+Usage: git vcl <command> [options]
+
+Commands:
+  init              Generate $SPEC_FILE from current commit's changed files
+  validate          Check that all changed files are assigned to a virtual CL
+  push [--dry-run]  Split commit into virtual CLs and push to Gerrit
+  status            Show review status of all virtual CLs on Gerrit
+  log               Show the virtual CL structure
+
+Workflow:
+  1. Make your changes in a single commit
+  2. git vcl init          -- generate the spec file
+  3. Edit .virtual-cls.json -- split files into virtual CLs
+  4. git vcl push          -- push chained CLs to Gerrit
+  5. Address feedback, amend your commit
+  6. git vcl push          -- updates existing CLs
+EOF
+  exit 1
+}
+
+# --- Helpers ---
+
+die() { echo "error: $*" >&2; exit 1; }
+
+require_spec() {
+  [[ -f "$SPEC_FILE" ]] || die "$SPEC_FILE not found. Run 'git vcl init' first."
+}
+
+require_jq() {
+  command -v jq &>/dev/null || die "jq is required. Install with: brew install jq"
+}
+
+require_clean() {
+  [[ -z "$(git status --porcelain)" ]] || die "Working tree is dirty. Commit or stash changes first."
+}
+
+get_upstream() {
+  jq -r '.upstream // "origin/master"' "$SPEC_FILE" 2>/dev/null || echo "origin/master"
+}
+
+get_merge_base() {
+  local upstream="${1:-origin/master}"
+  git merge-base HEAD "$upstream"
+}
+
+get_changed_files() {
+  git diff --name-only "$(get_merge_base "$1")" HEAD
+}
+
+get_remote_url() {
+  local url
+  url=$(jq -r '.remote_url // empty' "$SPEC_FILE" 2>/dev/null || echo "")
+  [[ -n "$url" ]] && echo "$url" && return
+  git remote get-url origin
+}
+
+get_target_branch() {
+  jq -r '.target_branch // "master"' "$SPEC_FILE" 2>/dev/null || echo "master"
+}
+
+# Generate a deterministic Change-Id from virtual CL id + base Change-Id
+generate_change_id() {
+  local vcl_id="$1"
+  local base_change_id="$2"
+  echo -n "vcl:${base_change_id}:${vcl_id}" | shasum -a 1 | awk '{print "I" $1}'
+}
+
+# Get ordered list of virtual CL ids (respecting depends_on)
+get_ordered_ids() {
+  jq -r '
+    # Simple topological sort: items with no deps first, then items whose deps are satisfied
+    def topo:
+      . as $all |
+      [] as $result |
+      reduce range(length) as $_ (
+        {result: [], remaining: $all};
+        .remaining as $rem |
+        ($rem | map(select(
+          (.depends_on // []) | length == 0 or
+          ((.depends_on // []) - .result | length == 0)
+        )) | .[0].id) as $next |
+        if $next then
+          .result += [$next] |
+          .remaining |= map(select(.id != $next))
+        else .
+        end
+      ) | .result[];
+    .virtual_cls | topo
+  ' "$SPEC_FILE"
+}
+
+# --- Commands ---
+
+cmd_init() {
+  local upstream="origin/master"
+  local base
+  base=$(get_merge_base "$upstream")
+  local files
+  files=$(get_changed_files "$upstream")
+
+  [[ -z "$files" ]] && die "No changed files between HEAD and $(git rev-parse --short "$base")"
+
+  # Get existing Change-Id from commit message
+  local change_id
+  change_id=$(git log -1 --format="%B" | grep "^Change-Id:" | awk '{print $2}' || echo "")
+  local commit_subject
+  commit_subject=$(git log -1 --format="%s")
+
+  echo "Commit: $commit_subject"
+  echo "Base:   $(git rev-parse --short "$base") ($upstream)"
+  echo ""
+  echo "Changed files ($(echo "$files" | wc -l | tr -d ' ')):"
+  echo "$files" | while read -r f; do echo "  $f"; done
+  echo ""
+
+  if [[ -f "$SPEC_FILE" ]]; then
+    echo "$SPEC_FILE already exists. Overwrite? [y/N]"
+    read -r answer
+    [[ "$answer" != "y" ]] && exit 0
+  fi
+
+  local files_json
+  files_json=$(echo "$files" | jq -R . | jq -s .)
+
+  jq -n \
+    --arg change_id "$change_id" \
+    --arg subject "$commit_subject" \
+    --argjson files "$files_json" \
+    '{
+      version: 1,
+      base_change_id: $change_id,
+      upstream: "origin/master",
+      target_branch: "master",
+      virtual_cls: [
+        {
+          id: "main",
+          title: $subject,
+          description: "",
+          reviewers: [],
+          depends_on: [],
+          files: $files
+        }
+      ]
+    }' > "$SPEC_FILE"
+
+  echo "Generated $SPEC_FILE with $(echo "$files" | wc -l | tr -d ' ') files in 1 virtual CL."
+  echo ""
+  echo "Next: edit $SPEC_FILE to split files into multiple virtual CLs."
+  echo "Then: git vcl validate && git vcl push"
+}
+
+cmd_validate() {
+  require_spec
+  local upstream
+  upstream=$(get_upstream)
+  local changed_files assigned_files
+
+  changed_files=$(get_changed_files "$upstream" | sort)
+  assigned_files=$(jq -r '.virtual_cls[].files[]' "$SPEC_FILE" | sort)
+
+  local ok=true
+
+  # Check for unassigned files
+  local unassigned
+  unassigned=$(comm -23 <(echo "$changed_files") <(echo "$assigned_files"))
+  if [[ -n "$unassigned" ]]; then
+    echo "ERROR: Files not assigned to any virtual CL:"
+    echo "$unassigned" | while read -r f; do echo "  $f"; done
+    ok=false
+  fi
+
+  # Check for files assigned but not changed
+  local extra
+  extra=$(comm -13 <(echo "$changed_files") <(echo "$assigned_files"))
+  if [[ -n "$extra" ]]; then
+    echo "WARNING: Files assigned but not in diff:"
+    echo "$extra" | while read -r f; do echo "  $f"; done
+  fi
+
+  # Check for duplicate assignments
+  local dupes
+  dupes=$(jq -r '.virtual_cls[].files[]' "$SPEC_FILE" | sort | uniq -d)
+  if [[ -n "$dupes" ]]; then
+    echo "ERROR: Files assigned to multiple virtual CLs:"
+    echo "$dupes" | while read -r f; do echo "  $f"; done
+    ok=false
+  fi
+
+  # Check base_change_id is set
+  local base_cid
+  base_cid=$(jq -r '.base_change_id // ""' "$SPEC_FILE")
+  if [[ -z "$base_cid" ]]; then
+    echo "WARNING: base_change_id is empty. Change-Ids will not be stable."
+  fi
+
+  $ok || exit 1
+
+  echo "OK: All $(echo "$changed_files" | wc -l | tr -d ' ') changed files are assigned."
+  echo ""
+
+  local vcl_count
+  vcl_count=$(jq '.virtual_cls | length' "$SPEC_FILE")
+  for i in $(seq 0 $((vcl_count - 1))); do
+    local id title file_count deps
+    id=$(jq -r ".virtual_cls[$i].id" "$SPEC_FILE")
+    title=$(jq -r ".virtual_cls[$i].title" "$SPEC_FILE")
+    file_count=$(jq ".virtual_cls[$i].files | length" "$SPEC_FILE")
+    deps=$(jq -r ".virtual_cls[$i].depends_on // [] | join(\", \")" "$SPEC_FILE")
+    local dep_str=""
+    [[ -n "$deps" ]] && dep_str=" -> depends: $deps"
+    echo "  [$id] $title ($file_count files)$dep_str"
+  done
+}
+
+cmd_log() {
+  require_spec
+
+  local vcl_count base_cid
+  vcl_count=$(jq '.virtual_cls | length' "$SPEC_FILE")
+  base_cid=$(jq -r '.base_change_id // ""' "$SPEC_FILE")
+
+  echo "Virtual CLs ($vcl_count):"
+  echo ""
+
+  for i in $(seq 0 $((vcl_count - 1))); do
+    local id title deps file_count change_id
+    id=$(jq -r ".virtual_cls[$i].id" "$SPEC_FILE")
+    title=$(jq -r ".virtual_cls[$i].title" "$SPEC_FILE")
+    deps=$(jq -r ".virtual_cls[$i].depends_on // [] | join(\", \")" "$SPEC_FILE")
+    file_count=$(jq ".virtual_cls[$i].files | length" "$SPEC_FILE")
+    change_id=$(generate_change_id "$id" "$base_cid")
+
+    local dep_str=""
+    [[ -n "$deps" ]] && dep_str=" (depends: $deps)"
+
+    echo "  $((i + 1)). [$id] $title${dep_str}"
+    echo "     Change-Id: $change_id"
+    echo "     Files:"
+    jq -r ".virtual_cls[$i].files[]" "$SPEC_FILE" | while read -r f; do
+      echo "       $f"
+    done
+    echo ""
+  done
+}
+
+cmd_push() {
+  require_spec
+  require_clean
+
+  local dry_run=false
+  [[ "${1:-}" == "--dry-run" ]] && dry_run=true
+
+  # Validate first
+  cmd_validate || exit 1
+  echo ""
+
+  local upstream base original_branch original_commit vcl_count base_cid target_branch
+  upstream=$(get_upstream)
+  base=$(get_merge_base "$upstream")
+  original_branch=$(git branch --show-current 2>/dev/null || echo "")
+  original_commit=$(git rev-parse HEAD)
+  vcl_count=$(jq '.virtual_cls | length' "$SPEC_FILE")
+  base_cid=$(jq -r '.base_change_id' "$SPEC_FILE")
+  target_branch=$(get_target_branch)
+
+  local ordered_ids
+  ordered_ids=$(get_ordered_ids)
+
+  echo "Push plan:"
+  echo "  Base:   $(git rev-parse --short "$base") ($upstream)"
+  echo "  Source: $(git rev-parse --short "$original_commit")"
+  echo "  Target: refs/for/$target_branch"
+  echo "  CLs:    $vcl_count"
+  echo ""
+
+  if $dry_run; then
+    echo "[DRY RUN] Would create these commits:"
+    echo ""
+    local n=1
+    for vcl_id in $ordered_ids; do
+      local title change_id file_count
+      title=$(jq -r ".virtual_cls[] | select(.id==\"$vcl_id\") | .title" "$SPEC_FILE")
+      change_id=$(generate_change_id "$vcl_id" "$base_cid")
+      file_count=$(jq ".virtual_cls[] | select(.id==\"$vcl_id\") | .files | length" "$SPEC_FILE")
+      echo "  $n. $title ($file_count files)"
+      echo "     Change-Id: $change_id"
+      jq -r ".virtual_cls[] | select(.id==\"$vcl_id\") | .files[]" "$SPEC_FILE" | while read -r f; do
+        echo "       $f"
+      done
+      echo ""
+      n=$((n + 1))
+    done
+    return
+  fi
+
+  # Create temp branch from merge base
+  local tmp_branch="_vcl_push_$$"
+  git checkout -q "$base"
+  git checkout -q -b "$tmp_branch"
+
+  # Cleanup on exit
+  cleanup() {
+    git checkout -q "${original_branch:-$original_commit}" 2>/dev/null || true
+    git branch -q -D "$tmp_branch" 2>/dev/null || true
+  }
+  trap cleanup EXIT
+
+  local n=1
+  for vcl_id in $ordered_ids; do
+    local title description change_id
+    title=$(jq -r ".virtual_cls[] | select(.id==\"$vcl_id\") | .title" "$SPEC_FILE")
+    description=$(jq -r ".virtual_cls[] | select(.id==\"$vcl_id\") | .description // \"\"" "$SPEC_FILE")
+    change_id=$(generate_change_id "$vcl_id" "$base_cid")
+
+    local files
+    files=$(jq -r ".virtual_cls[] | select(.id==\"$vcl_id\") | .files[]" "$SPEC_FILE")
+
+    local has_files=false
+    for f in $files; do
+      if git show "${original_commit}:${f}" &>/dev/null; then
+        git checkout "$original_commit" -- "$f"
+        has_files=true
+      else
+        git rm -q "$f" 2>/dev/null || true
+        has_files=true
+      fi
+    done
+
+    if ! $has_files; then
+      echo "  $n. [$vcl_id] SKIPPED (no files)"
+      n=$((n + 1))
+      continue
+    fi
+
+    # Build commit message
+    local msg="$title"
+    [[ -n "$description" && "$description" != "" ]] && msg="$title
+
+$description"
+    msg="$msg
+
+Change-Id: $change_id"
+
+    git commit -q -m "$msg"
+    local file_count
+    file_count=$(echo "$files" | wc -w | tr -d ' ')
+    echo "  $n. [$vcl_id] $title ($file_count files)"
+    n=$((n + 1))
+  done
+
+  echo ""
+
+  # Build push refspec with reviewers
+  local push_opts=""
+  for vcl_id in $ordered_ids; do
+    local reviewers
+    reviewers=$(jq -r ".virtual_cls[] | select(.id==\"$vcl_id\") | .reviewers // [] | .[]" "$SPEC_FILE" 2>/dev/null)
+    for r in $reviewers; do
+      # Dedupe reviewers in push opts
+      if [[ "$push_opts" != *"r=$r"* ]]; then
+        [[ -z "$push_opts" ]] && push_opts="%r=$r" || push_opts="${push_opts},r=$r"
+      fi
+    done
+  done
+
+  local refspec="HEAD:refs/for/${target_branch}${push_opts}"
+  local remote_url
+  remote_url=$(get_remote_url)
+
+  echo "Pushing to $remote_url ..."
+  echo "  refspec: $refspec"
+  echo ""
+
+  if git -c http.cookiefile=~/.gitcookies push "$remote_url" "$refspec"; then
+    echo ""
+    echo "Done! Virtual CLs pushed as a chain."
+  else
+    echo ""
+    die "Push failed."
+  fi
+}
+
+cmd_status() {
+  require_spec
+
+  local base_cid vcl_count gerrit_url
+  base_cid=$(jq -r '.base_change_id' "$SPEC_FILE")
+  vcl_count=$(jq '.virtual_cls | length' "$SPEC_FILE")
+  gerrit_url=$(get_remote_url | sed 's|/a/.*||; s|\.git$||')
+
+  echo "Virtual CL Status:"
+  echo ""
+
+  for i in $(seq 0 $((vcl_count - 1))); do
+    local id title change_id
+    id=$(jq -r ".virtual_cls[$i].id" "$SPEC_FILE")
+    title=$(jq -r ".virtual_cls[$i].title" "$SPEC_FILE")
+    change_id=$(generate_change_id "$id" "$base_cid")
+
+    local info=""
+    if result=$(curl -s -b ~/.gitcookies "${gerrit_url}/a/changes/?q=change:${change_id}&o=LABELS" 2>/dev/null); then
+      result=$(echo "$result" | tail -1)
+      local status cl_number cr v
+      status=$(echo "$result" | jq -r '.[0].status // "NOT FOUND"' 2>/dev/null || echo "?")
+      cl_number=$(echo "$result" | jq -r '.[0]._number // ""' 2>/dev/null || echo "")
+      cr=$(echo "$result" | jq -r '.[0].labels["Code-Review"].approved // empty' 2>/dev/null && echo "+2" || echo "")
+      v=$(echo "$result" | jq -r '.[0].labels.Verified.approved // empty' 2>/dev/null && echo "+1" || echo "")
+
+      if [[ -n "$cl_number" && "$cl_number" != "null" ]]; then
+        local badges=""
+        [[ -n "$cr" ]] && badges=" [CR$cr]"
+        [[ -n "$v" ]] && badges="${badges} [V$v]"
+        echo "  [$id] $title"
+        echo "    ${gerrit_url}/c/${cl_number} | ${status}${badges}"
+      else
+        echo "  [$id] $title"
+        echo "    Not pushed yet (Change-Id: $change_id)"
+      fi
+    else
+      echo "  [$id] $title"
+      echo "    Could not query Gerrit"
+    fi
+    echo ""
+  done
+}
+
+# --- Main ---
+
+require_jq
+
+case "${1:-}" in
+  init)     cmd_init ;;
+  validate) cmd_validate ;;
+  log)      cmd_log ;;
+  push)     cmd_push "${2:-}" ;;
+  status)   cmd_status ;;
+  -h|--help|help) usage ;;
+  *)        usage ;;
+esac
