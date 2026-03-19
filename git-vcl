@@ -51,7 +51,10 @@ require_jq() {
 }
 
 require_clean() {
-  [[ -z "$(git status --porcelain)" ]] || die "Working tree is dirty. Commit or stash changes first."
+  # Allow .virtual-cls.json to be untracked/modified
+  local dirty
+  dirty=$(git status --porcelain | grep -v "^?? \.virtual-cls\.json$" | grep -v "^ M \.virtual-cls\.json$" || true)
+  [[ -z "$dirty" ]] || die "Working tree is dirty. Commit or stash changes first.\n$(echo "$dirty")"
 }
 
 get_upstream() {
@@ -88,24 +91,20 @@ generate_change_id() {
 # Get ordered list of virtual CL ids (respecting depends_on)
 get_ordered_ids() {
   jq -r '
-    # Simple topological sort: items with no deps first, then items whose deps are satisfied
-    def topo:
-      . as $all |
-      [] as $result |
-      reduce range(length) as $_ (
-        {result: [], remaining: $all};
-        .remaining as $rem |
-        ($rem | map(select(
-          (.depends_on // []) | length == 0 or
-          ((.depends_on // []) - .result | length == 0)
-        )) | .[0].id) as $next |
-        if $next then
-          .result += [$next] |
-          .remaining |= map(select(.id != $next))
-        else .
-        end
-      ) | .result[];
-    .virtual_cls | topo
+    .virtual_cls as $all |
+    {result: [], remaining: $all} |
+    until(.remaining | length == 0;
+      .result as $done |
+      (.remaining | map(select(
+        (.depends_on // []) - ($done | map(.)) | length == 0
+      ))) as $ready |
+      if ($ready | length) == 0 then
+        error("circular dependency detected")
+      else
+        .result += [$ready[0].id] |
+        .remaining |= map(select(.id != $ready[0].id))
+      end
+    ) | .result[]
   ' "$SPEC_FILE"
 }
 
@@ -155,9 +154,6 @@ cmd_init() {
         {
           id: "main",
           title: $subject,
-          description: "",
-          reviewers: [],
-          depends_on: [],
           files: $files
         }
       ]
@@ -318,10 +314,17 @@ cmd_push() {
   git checkout -q "$base"
   git checkout -q -b "$tmp_branch"
 
-  # Cleanup on exit
+  # Cleanup on exit - use global vars for trap
+  _VCL_ORIG_BRANCH="$original_branch"
+  _VCL_ORIG_COMMIT="$original_commit"
+  _VCL_TMP_BRANCH="$tmp_branch"
   cleanup() {
-    git checkout -q "${original_branch:-$original_commit}" 2>/dev/null || true
-    git branch -q -D "$tmp_branch" 2>/dev/null || true
+    if [[ -n "${_VCL_ORIG_BRANCH:-}" ]]; then
+      git checkout -q "$_VCL_ORIG_BRANCH" 2>/dev/null || true
+    else
+      git checkout -q "${_VCL_ORIG_COMMIT:-HEAD}" 2>/dev/null || true
+    fi
+    git branch -q -D "${_VCL_TMP_BRANCH:-}" 2>/dev/null || true
   }
   trap cleanup EXIT
 
@@ -398,6 +401,10 @@ Change-Id: $change_id"
     echo ""
     die "Push failed."
   fi
+
+  # Explicit cleanup (trap handles error cases)
+  cleanup
+  trap - EXIT
 }
 
 cmd_status() {

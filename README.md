@@ -95,19 +95,16 @@ Queries Gerrit for the review status of each virtual CL.
 
 ## `.virtual-cls.json` Format
 
+Minimal example -- just `id`, `title`, and `files`:
+
 ```json
 {
   "version": 1,
   "base_change_id": "I045c...",
-  "upstream": "origin/master",
-  "target_branch": "master",
   "virtual_cls": [
     {
       "id": "entity-layer",
       "title": "Add avatarEmail field to Account entity",
-      "description": "Longer description for the commit message.",
-      "reviewers": ["nitzan@google.com"],
-      "depends_on": [],
       "files": [
         "java/com/google/gerrit/entities/Account.java",
         "java/com/google/gerrit/server/account/AccountDelta.java"
@@ -116,7 +113,6 @@ Queries Gerrit for the review status of each virtual CL.
     {
       "id": "rest-api",
       "title": "Add REST endpoint for avatar email",
-      "reviewers": ["nasser@google.com"],
       "depends_on": ["entity-layer"],
       "files": [
         "java/com/google/gerrit/server/restapi/account/PutAvatarEmail.java"
@@ -126,18 +122,20 @@ Queries Gerrit for the review status of each virtual CL.
 }
 ```
 
-| Field | Description |
-|-------|-------------|
-| `base_change_id` | Change-Id from your original commit. Used to generate stable Change-Ids for virtual CLs. |
-| `upstream` | Branch to diff against (default: `origin/master`) |
-| `target_branch` | Gerrit target branch (default: `master`) |
-| `remote_url` | Optional: override push URL |
-| `virtual_cls[].id` | Unique identifier for the virtual CL |
-| `virtual_cls[].title` | Commit subject line |
-| `virtual_cls[].description` | Optional commit body |
-| `virtual_cls[].reviewers` | Gerrit reviewers to add |
-| `virtual_cls[].depends_on` | IDs of virtual CLs this depends on (controls commit order) |
-| `virtual_cls[].files` | Files belonging to this virtual CL |
+Add reviewers via the Gerrit web UI, or optionally in the JSON:
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `base_change_id` | yes | Change-Id from your original commit. Used to generate stable Change-Ids for virtual CLs. |
+| `upstream` | no | Branch to diff against (default: `origin/master`) |
+| `target_branch` | no | Gerrit target branch (default: `master`) |
+| `remote_url` | no | Override push URL |
+| `virtual_cls[].id` | yes | Unique identifier for the virtual CL |
+| `virtual_cls[].title` | yes | Commit subject line |
+| `virtual_cls[].files` | yes | Files belonging to this virtual CL |
+| `virtual_cls[].description` | no | Commit body |
+| `virtual_cls[].reviewers` | no | Gerrit reviewers to add on push |
+| `virtual_cls[].depends_on` | no | IDs of virtual CLs this depends on (controls commit order) |
 
 ## How It Works
 

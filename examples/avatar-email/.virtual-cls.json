@@ -1,15 +1,10 @@
 {
   "version": 1,
   "base_change_id": "I045c075b1bbd7ee7eabb1a144d9b577e907daf5f",
-  "upstream": "origin/master",
-  "target_branch": "master",
   "virtual_cls": [
     {
       "id": "entity-layer",
       "title": "Add avatarEmail field to Account entity",
-      "description": "Add the new field to the Account record, AccountDelta, and AccountProperties for persistence.",
-      "reviewers": ["nitzan@google.com"],
-      "depends_on": [],
       "files": [
         "java/com/google/gerrit/entities/Account.java",
         "java/com/google/gerrit/server/account/AccountDelta.java",
@@ -19,8 +14,6 @@
     {
       "id": "proto-cache",
       "title": "Add avatarEmail to AccountProto for caching",
-      "description": "Update cache.proto and AccountProtoConverter to persist avatarEmail through the account cache. Includes round-trip tests.",
-      "reviewers": ["nitzan@google.com"],
       "depends_on": ["entity-layer"],
       "files": [
         "proto/cache.proto",
@@ -32,8 +25,6 @@
     {
       "id": "rest-api",
       "title": "Add REST endpoint for avatar email",
-      "description": "PUT /accounts/{id}/emails/{email}/avatar endpoint, GetEmails update, and IdentifiedUser helper.",
-      "reviewers": ["nasser@google.com"],
       "depends_on": ["entity-layer"],
       "files": [
         "java/com/google/gerrit/server/restapi/account/PutAvatarEmail.java",
@@ -46,8 +37,6 @@
     {
       "id": "frontend",
       "title": "Add Avatar radio column to email settings UI",
-      "description": "Avatar radio button in gr-email-editor and REST API wiring.",
-      "reviewers": ["milutin@google.com"],
       "depends_on": ["rest-api"],
       "files": [
         "polygerrit-ui/app/api/rest-api.ts",
