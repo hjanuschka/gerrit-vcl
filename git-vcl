@@ -50,12 +50,7 @@ require_jq() {
   command -v jq &>/dev/null || die "jq is required. Install with: brew install jq"
 }
 
-require_clean() {
-  # Allow .virtual-cls.json to be untracked/modified
-  local dirty
-  dirty=$(git status --porcelain | grep -v "^?? \.virtual-cls\.json$" | grep -v "^ M \.virtual-cls\.json$" || true)
-  [[ -z "$dirty" ]] || die "Working tree is dirty. Commit or stash changes first.\n$(echo "$dirty")"
-}
+
 
 get_upstream() {
   jq -r '.upstream // "origin/master"' "$SPEC_FILE" 2>/dev/null || echo "origin/master"
@@ -261,7 +256,6 @@ cmd_log() {
 
 cmd_push() {
   require_spec
-  require_clean
 
   local dry_run=false
   [[ "${1:-}" == "--dry-run" ]] && dry_run=true
@@ -309,6 +303,21 @@ cmd_push() {
     return
   fi
 
+  # Save spec to temp file before stashing (stash hides untracked files)
+  local tmp_spec
+  tmp_spec=$(mktemp)
+  cp "$SPEC_FILE" "$tmp_spec"
+
+  # Stash any uncommitted changes (untracked files, staged changes, etc.)
+  local did_stash=false
+  if [[ -n "$(git status --porcelain)" ]]; then
+    git stash push -q --include-untracked -m "git-vcl: temporary stash"
+    did_stash=true
+  fi
+
+  # Use saved spec for all subsequent reads
+  SPEC_FILE="$tmp_spec"
+
   # Create temp branch from merge base
   local tmp_branch="_vcl_push_$$"
   git checkout -q "$base"
@@ -318,6 +327,8 @@ cmd_push() {
   _VCL_ORIG_BRANCH="$original_branch"
   _VCL_ORIG_COMMIT="$original_commit"
   _VCL_TMP_BRANCH="$tmp_branch"
+  _VCL_DID_STASH="$did_stash"
+  _VCL_TMP_SPEC="$tmp_spec"
   cleanup() {
     if [[ -n "${_VCL_ORIG_BRANCH:-}" ]]; then
       git checkout -q "$_VCL_ORIG_BRANCH" 2>/dev/null || true
@@ -325,6 +336,10 @@ cmd_push() {
       git checkout -q "${_VCL_ORIG_COMMIT:-HEAD}" 2>/dev/null || true
     fi
     git branch -q -D "${_VCL_TMP_BRANCH:-}" 2>/dev/null || true
+    if [[ "${_VCL_DID_STASH:-false}" == "true" ]]; then
+      git stash pop -q 2>/dev/null || true
+    fi
+    rm -f "${_VCL_TMP_SPEC:-}" 2>/dev/null || true
   }
   trap cleanup EXIT
 
