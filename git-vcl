@@ -234,19 +234,23 @@ cmd_log() {
   echo ""
 
   for i in $(seq 0 $((vcl_count - 1))); do
-    local id title deps file_count change_id
+    local id title deps file_count change_id cl_url cl_number
     id=$(jq -r ".virtual_cls[$i].id" "$SPEC_FILE")
     title=$(jq -r ".virtual_cls[$i].title" "$SPEC_FILE")
     deps=$(jq -r ".virtual_cls[$i].depends_on // [] | join(\", \")" "$SPEC_FILE")
     file_count=$(jq ".virtual_cls[$i].files | length" "$SPEC_FILE")
-    change_id=$(generate_change_id "$id" "$base_cid")
+    change_id=$(jq -r ".virtual_cls[$i].change_id // empty" "$SPEC_FILE" 2>/dev/null || true)
+    [[ -z "$change_id" ]] && change_id=$(generate_change_id "$id" "$base_cid")
+    cl_url=$(jq -r ".virtual_cls[$i].cl_url // empty" "$SPEC_FILE" 2>/dev/null || true)
+    cl_number=$(jq -r ".virtual_cls[$i].cl_number // empty" "$SPEC_FILE" 2>/dev/null || true)
 
     local dep_str=""
     [[ -n "$deps" ]] && dep_str=" (depends: $deps)"
 
     echo "  $((i + 1)). [$id] $title${dep_str}"
+    [[ -n "$cl_url" ]] && echo "     CL: $cl_url"
     echo "     Change-Id: $change_id"
-    echo "     Files:"
+    echo "     Files ($file_count):"
     jq -r ".virtual_cls[$i].files[]" "$SPEC_FILE" | while read -r f; do
       echo "       $f"
     done
@@ -409,17 +413,57 @@ Change-Id: $change_id"
   echo "  refspec: $refspec"
   echo ""
 
-  if git -c http.cookiefile=~/.gitcookies push "$remote_url" "$refspec"; then
+  local push_output
+  if push_output=$(git -c http.cookiefile=~/.gitcookies push "$remote_url" "$refspec" 2>&1); then
+    echo "$push_output"
     echo ""
     echo "Done! Virtual CLs pushed as a chain."
   else
+    echo "$push_output"
     echo ""
     die "Push failed."
   fi
 
-  # Explicit cleanup (trap handles error cases)
+  # Explicit cleanup first so we're back on the original branch
   cleanup
   trap - EXIT
+
+  # Parse CL numbers from push output and update the real .virtual-cls.json
+  # Gerrit output looks like:
+  #   http://localhost:8090/c/vcl-test/+/1 Add avatarEmail field to Account entity [NEW]
+  #   http://localhost:8090/c/vcl-test/+/2 Add REST endpoint for avatar email
+  local real_spec=".virtual-cls.json"
+  [[ -f "$real_spec" ]] || return 0
+
+  local updated_spec
+  updated_spec=$(cat "$real_spec")
+
+  for vcl_id in $ordered_ids; do
+    local title change_id cl_url cl_number
+    title=$(echo "$updated_spec" | jq -r ".virtual_cls[] | select(.id==\"$vcl_id\") | .title")
+    change_id=$(generate_change_id "$vcl_id" "$base_cid")
+
+    # Match CL URL from push output by title
+    cl_url=$(echo "$push_output" | grep -F "$title" | grep -oE 'https?://[^ ]+' | head -1 || true)
+    cl_number=$(echo "$cl_url" | grep -oE '/\+/[0-9]+' | grep -oE '[0-9]+' || true)
+
+    if [[ -n "$cl_number" ]]; then
+      updated_spec=$(echo "$updated_spec" | jq \
+        --arg id "$vcl_id" \
+        --arg change_id "$change_id" \
+        --arg cl_number "$cl_number" \
+        --arg cl_url "$cl_url" \
+        '(.virtual_cls[] | select(.id == $id)) |= . + {
+          change_id: $change_id,
+          cl_number: ($cl_number | tonumber),
+          cl_url: $cl_url
+        }')
+    fi
+  done
+
+  echo "$updated_spec" | jq . > "$real_spec"
+  echo ""
+  echo "Updated $real_spec with CL numbers."
 }
 
 cmd_status() {
@@ -434,13 +478,22 @@ cmd_status() {
   echo ""
 
   for i in $(seq 0 $((vcl_count - 1))); do
-    local id title change_id
+    local id title change_id cl_number_stored
     id=$(jq -r ".virtual_cls[$i].id" "$SPEC_FILE")
     title=$(jq -r ".virtual_cls[$i].title" "$SPEC_FILE")
-    change_id=$(generate_change_id "$id" "$base_cid")
+    change_id=$(jq -r ".virtual_cls[$i].change_id // empty" "$SPEC_FILE" 2>/dev/null || true)
+    [[ -z "$change_id" ]] && change_id=$(generate_change_id "$id" "$base_cid")
+    cl_number_stored=$(jq -r ".virtual_cls[$i].cl_number // empty" "$SPEC_FILE" 2>/dev/null || true)
 
-    local info=""
-    if result=$(curl -s -b ~/.gitcookies "${gerrit_url}/a/changes/?q=change:${change_id}&o=LABELS" 2>/dev/null); then
+    # Query by CL number if known, otherwise by Change-Id
+    local query result
+    if [[ -n "$cl_number_stored" ]]; then
+      query="change:$cl_number_stored"
+    else
+      query="change:$change_id"
+    fi
+
+    if result=$(curl -s -b ~/.gitcookies "${gerrit_url}/a/changes/?q=${query}&o=LABELS" 2>/dev/null); then
       result=$(echo "$result" | tail -1)
       local status cl_number cr v
       status=$(echo "$result" | jq -r '.[0].status // "NOT FOUND"' 2>/dev/null || echo "?")
@@ -452,8 +505,13 @@ cmd_status() {
         local badges=""
         [[ -n "$cr" ]] && badges=" [CR$cr]"
         [[ -n "$v" ]] && badges="${badges} [V$v]"
+        # Use stored cl_url if available, otherwise construct from gerrit_url
+        local display_url
+        local stored_url
+        stored_url=$(jq -r ".virtual_cls[$i].cl_url // empty" "$SPEC_FILE" 2>/dev/null || true)
+        display_url="${stored_url:-${gerrit_url}/c/${cl_number}}"
         echo "  [$id] $title"
-        echo "    ${gerrit_url}/c/${cl_number} | ${status}${badges}"
+        echo "    ${display_url} | ${status}${badges}"
       else
         echo "  [$id] $title"
         echo "    Not pushed yet (Change-Id: $change_id)"
