@@ -6,10 +6,10 @@ Split a single commit into multiple chained Gerrit CLs for review, while keeping
 
 Reviewers want small, focused CLs. Developers want to work on a single commit. Maintaining multiple dependent CLs means:
 
-- **Rebase hell** - changing CL 1 of 5 requires rebasing CLs 2-5
-- **Contradicting feedback** - different reviewers on different CLs give conflicting direction
-- **Context switching** - tracking review state across 10 CLs is exhausting
-- **Lost momentum** - async review across many CLs stalls progress for weeks
+- **Rebase hell** -- changing CL 1 of 5 requires rebasing CLs 2-5
+- **Contradicting feedback** -- different reviewers on different CLs give conflicting direction
+- **Context switching** -- tracking review state across 10 CLs is exhausting
+- **Lost momentum** -- async review across many CLs stalls progress for weeks
 
 ## The Solution
 
@@ -20,10 +20,10 @@ Your single commit (18 files)
         |
         | git vcl push
         v
-CL 1: entity-layer    (3 files)  --> reviewer: nitzan
-CL 2: proto-cache      (4 files)  --> reviewer: nitzan
-CL 3: rest-api         (5 files)  --> reviewer: nasser
-CL 4: frontend         (6 files)  --> reviewer: milutin
+CL 1: entity-layer    (3 files)  \
+CL 2: proto-cache     (4 files)   |-- relation chain in Gerrit
+CL 3: rest-api        (5 files)   |
+CL 4: frontend        (6 files)  /
 ```
 
 CLs appear as a **relation chain** in Gerrit, each reviewable independently.
@@ -31,7 +31,7 @@ CLs appear as a **relation chain** in Gerrit, each reviewable independently.
 ## Install
 
 ```bash
-# Clone and add to PATH
+# Clone and symlink
 git clone https://github.com/hjanuschka/gerrit-vcl.git
 ln -s $(pwd)/gerrit-vcl/git-vcl /usr/local/bin/git-vcl
 
@@ -40,10 +40,14 @@ brew install jq   # macOS
 apt install jq    # Linux
 ```
 
-## Quick Start
+## Workflows
+
+### A) Single commit, split for review
+
+You have one commit with all your changes. Split it into focused CLs:
 
 ```bash
-# 1. Work on your feature in a single commit
+# 1. Make your changes in a single commit
 git commit -m "Add avatar email option"
 
 # 2. Generate the spec file
@@ -62,40 +66,48 @@ git vcl push
 vim some-file.java
 git add -u && git commit --amend
 
-# 7. Push again -- updates existing CLs
+# 7. Push again -- updates existing CLs (same Change-Ids)
 git vcl push
 ```
 
+### B) Existing stacked branches
+
+You already have stacked branches (`cl1 -> cl2 -> cl3`). Import them:
+
+```bash
+# 1. Import branch structure into .virtual-cls.json
+git vcl import feature/entity feature/rest-api feature/frontend
+
+# 2. Squash into a single commit for the vcl workflow
+git vcl squash
+
+# 3. Push -- splits back into chained CLs, preserving Change-Ids
+git vcl push
+
+# 4. Now work on a single commit going forward
+vim some-file.java
+git add -u && git commit --amend
+git vcl push
+```
+
+`import` diffs each branch against its predecessor, extracts Change-Ids from commit messages, and builds the spec automatically.
+
 ## Commands
 
-### `git vcl init`
-
-Generates a `.virtual-cls.json` skeleton from your current commit's changed files. All files start in a single virtual CL -- edit the file to split them.
-
-### `git vcl validate`
-
-Checks that:
-- Every changed file is assigned to exactly one virtual CL
-- No file appears in multiple virtual CLs
-- No assigned files are missing from the diff
-
-### `git vcl push [--dry-run]`
-
-Splits your commit into a chain of commits (one per virtual CL) and pushes to Gerrit. Each commit gets a deterministic Change-Id so re-pushing updates existing CLs.
-
-Use `--dry-run` to see what would be pushed without actually pushing.
-
-### `git vcl log`
-
-Shows the virtual CL structure with Change-Ids and file assignments.
-
-### `git vcl status`
-
-Queries Gerrit for the review status of each virtual CL.
+| Command | Description |
+|---------|-------------|
+| `git vcl init` | Generate `.virtual-cls.json` from current commit's changed files |
+| `git vcl import <branches...>` | Generate `.virtual-cls.json` from existing stacked branches |
+| `git vcl squash` | Squash stacked branches into a single commit |
+| `git vcl validate` | Check that all changed files are assigned to exactly one virtual CL |
+| `git vcl push` | Split commit into chained CLs and push to Gerrit |
+| `git vcl push --dry-run` | Show what would be pushed without pushing |
+| `git vcl log` | Show virtual CL structure with CL links |
+| `git vcl status` | Query Gerrit for review status of each virtual CL |
 
 ## `.virtual-cls.json` Format
 
-Minimal example -- just `id`, `title`, and `files`:
+Minimal -- just `id`, `title`, and `files`:
 
 ```json
 {
@@ -122,11 +134,26 @@ Minimal example -- just `id`, `title`, and `files`:
 }
 ```
 
-Add reviewers via the Gerrit web UI, or optionally in the JSON:
+Add reviewers via the Gerrit web UI, or optionally in the JSON.
+
+After first push, CL numbers and URLs are saved back into the JSON automatically:
+
+```json
+{
+  "id": "entity-layer",
+  "title": "Add avatarEmail field to Account entity",
+  "files": ["..."],
+  "change_id": "I5930cfcf36731c717c4664e44feca97d2226db80",
+  "cl_number": 554881,
+  "cl_url": "https://gerrit-review.googlesource.com/c/gerrit/+/554881"
+}
+```
+
+### Fields
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `base_change_id` | yes | Change-Id from your original commit. Used to generate stable Change-Ids for virtual CLs. |
+| `base_change_id` | yes | Change-Id from your commit. Used to generate stable Change-Ids for virtual CLs. |
 | `upstream` | no | Branch to diff against (default: `origin/master`) |
 | `target_branch` | no | Gerrit target branch (default: `master`) |
 | `remote_url` | no | Override push URL |
@@ -136,32 +163,34 @@ Add reviewers via the Gerrit web UI, or optionally in the JSON:
 | `virtual_cls[].description` | no | Commit body |
 | `virtual_cls[].reviewers` | no | Gerrit reviewers to add on push |
 | `virtual_cls[].depends_on` | no | IDs of virtual CLs this depends on (controls commit order) |
+| `virtual_cls[].change_id` | auto | Set after first push or import |
+| `virtual_cls[].cl_number` | auto | Set after first push |
+| `virtual_cls[].cl_url` | auto | Set after first push |
 
 ## How It Works
 
-Under the hood, `git vcl push`:
+`git vcl push` does this behind the scenes:
 
-1. Reads `.virtual-cls.json`
+1. Stashes any uncommitted changes (untracked files, WIP edits -- doesn't matter)
 2. Creates a temporary branch from the merge-base with upstream
 3. For each virtual CL (in dependency order):
    - Checks out only its files from your commit
    - Creates a commit with a deterministic Change-Id
 4. Pushes the commit chain to `refs/for/<target_branch>`
-5. Returns to your original branch (single commit untouched)
+5. Returns to your original branch and restores stashed changes
+6. Saves CL numbers and URLs back into `.virtual-cls.json`
+
+The resulting commit chain:
 
 ```
 origin/master
-  |
   +-- commit 1 (entity-layer)     Change-Id: Iaaa...
-  |
   +-- commit 2 (proto-cache)      Change-Id: Ibbb...
-  |
   +-- commit 3 (rest-api)         Change-Id: Iccc...
-  |
-  +-- commit 4 (frontend)         Change-Id: Iddd...  <-- pushed
+  +-- commit 4 (frontend)         Change-Id: Iddd...  <-- pushed to refs/for/master
 ```
 
-Gerrit shows these as a **relation chain**. Each CL is independently reviewable.
+Gerrit shows these as a **relation chain**. Each CL is independently reviewable. Re-pushing after amending updates existing CLs (same Change-Ids).
 
 ## Example
 
@@ -169,7 +198,7 @@ See [examples/avatar-email](examples/avatar-email/) for a real-world `.virtual-c
 
 ## Limitations
 
-- **File-level only**: Files are assigned to virtual CLs entirely. If one file has changes for multiple concerns, assign it to the earliest virtual CL in the chain.
+- **File-level only**: Files are assigned to virtual CLs entirely. No hunk-level splitting.
 - **Linear chain**: Virtual CLs form a linear commit chain. Diamond dependencies are flattened.
 - **Gerrit only**: Uses Gerrit's `refs/for/` push model. Not compatible with GitHub PRs.
 
