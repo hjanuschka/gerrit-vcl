@@ -22,18 +22,25 @@ Usage: git vcl <command> [options]
 
 Commands:
   init              Generate $SPEC_FILE from current commit's changed files
+  import <branches> Generate $SPEC_FILE from existing stacked branches
   validate          Check that all changed files are assigned to a virtual CL
   push [--dry-run]  Split commit into virtual CLs and push to Gerrit
   status            Show review status of all virtual CLs on Gerrit
   log               Show the virtual CL structure
 
-Workflow:
+Workflow A (single commit, split for review):
   1. Make your changes in a single commit
   2. git vcl init          -- generate the spec file
   3. Edit .virtual-cls.json -- split files into virtual CLs
   4. git vcl push          -- push chained CLs to Gerrit
   5. Address feedback, amend your commit
   6. git vcl push          -- updates existing CLs
+
+Workflow B (existing stacked branches):
+  1. You already have branches: cl1 -> cl2 -> cl3
+  2. git vcl import cl1 cl2 cl3
+  3. Squash into one commit: git vcl squash
+  4. git vcl push
 EOF
   exit 1
 }
@@ -158,6 +165,158 @@ cmd_init() {
   echo ""
   echo "Next: edit $SPEC_FILE to split files into multiple virtual CLs."
   echo "Then: git vcl validate && git vcl push"
+}
+
+cmd_import() {
+  local branches=("$@")
+
+  if [[ ${#branches[@]} -lt 1 ]]; then
+    die "Usage: git vcl import <branch1> [branch2] [branch3] ...
+
+Branches should be in dependency order (base first, tip last).
+
+Example:
+  git vcl import feature/entity feature/rest-api feature/frontend
+
+The tool diffs each branch against its predecessor to determine
+which files belong to each virtual CL."
+  fi
+
+  # Verify all branches exist
+  for b in "${branches[@]}"; do
+    git rev-parse --verify "$b" &>/dev/null || die "Branch '$b' not found."
+  done
+
+  local upstream="origin/master"
+  local prev="$upstream"
+
+  echo "Importing ${#branches[@]} branches as virtual CLs:"
+  echo "  Base: $upstream"
+  echo ""
+
+  local vcl_json_array="[]"
+
+  for b in "${branches[@]}"; do
+    # Get files changed between this branch and previous
+    local files
+    files=$(git diff --name-only "$prev" "$b")
+
+    if [[ -z "$files" ]]; then
+      echo "  WARNING: No files changed between $prev and $b, skipping."
+      prev="$b"
+      continue
+    fi
+
+    # Extract Change-Id from the branch's HEAD commit
+    local change_id
+    change_id=$(git log -1 --format="%B" "$b" | grep "^Change-Id:" | awk '{print $2}' || echo "")
+
+    # Extract CL number if there's a Change-Id (query Gerrit later, or leave empty)
+    local commit_subject
+    commit_subject=$(git log -1 --format="%s" "$b")
+
+    # Use branch name as id (sanitize: replace / with -)
+    local vcl_id
+    vcl_id=$(echo "$b" | sed 's|/|-|g; s|[^a-zA-Z0-9_-]|-|g')
+
+    local files_json
+    files_json=$(echo "$files" | jq -R . | jq -s .)
+    local file_count
+    file_count=$(echo "$files" | wc -l | tr -d ' ')
+
+    # Build depends_on from previous virtual CL
+    local depends_on="[]"
+    if [[ "$prev" != "$upstream" ]]; then
+      local prev_id
+      prev_id=$(echo "$prev" | sed 's|/|-|g; s|[^a-zA-Z0-9_-]|-|g')
+      depends_on="[\"$prev_id\"]"
+    fi
+
+    # Build this virtual CL entry
+    local vcl_entry
+    vcl_entry=$(jq -n \
+      --arg id "$vcl_id" \
+      --arg title "$commit_subject" \
+      --arg change_id "$change_id" \
+      --argjson files "$files_json" \
+      --argjson depends_on "$depends_on" \
+      '{id: $id, title: $title, files: $files, depends_on: $depends_on} +
+       (if $change_id != "" then {change_id: $change_id} else {} end)')
+
+    vcl_json_array=$(echo "$vcl_json_array" | jq --argjson entry "$vcl_entry" '. + [$entry]')
+
+    echo "  [$vcl_id] $commit_subject ($file_count files)"
+    [[ -n "$change_id" ]] && echo "    Change-Id: $change_id"
+
+    prev="$b"
+  done
+
+  # Get base_change_id from the tip branch
+  local tip_branch="${branches[-1]}"
+  local base_change_id
+  base_change_id=$(git log -1 --format="%B" "$tip_branch" | grep "^Change-Id:" | awk '{print $2}' || echo "")
+
+  # Write spec
+  jq -n \
+    --arg base_cid "$base_change_id" \
+    --argjson vcls "$vcl_json_array" \
+    '{
+      version: 1,
+      base_change_id: $base_cid,
+      upstream: "origin/master",
+      target_branch: "master",
+      virtual_cls: $vcls
+    }' > "$SPEC_FILE"
+
+  echo ""
+  echo "Generated $SPEC_FILE with ${#branches[@]} virtual CLs."
+  echo ""
+  echo "Next steps:"
+  echo "  1. Squash branches into one commit: git vcl squash"
+  echo "  2. Or just use as-is: git vcl push"
+}
+
+cmd_squash() {
+  require_spec
+
+  local upstream
+  upstream=$(get_upstream)
+  local current_branch
+  current_branch=$(git branch --show-current 2>/dev/null || echo "")
+
+  [[ -z "$current_branch" ]] && die "Not on a branch. Checkout the tip branch first."
+
+  local base
+  base=$(get_merge_base "$upstream")
+
+  # Collect all files from all virtual CLs
+  local all_files
+  all_files=$(jq -r '.virtual_cls[].files[]' "$SPEC_FILE" | sort -u)
+  local file_count
+  file_count=$(echo "$all_files" | wc -l | tr -d ' ')
+
+  echo "Squashing into single commit on '$current_branch'..."
+  echo "  Base: $(git rev-parse --short "$base") ($upstream)"
+  echo "  Files: $file_count"
+  echo ""
+
+  # Soft reset to base, keeping all changes staged
+  git reset --soft "$base"
+
+  # Commit everything as one commit
+  local titles
+  titles=$(jq -r '.virtual_cls[].title' "$SPEC_FILE" | sed 's/^/- /')
+  local first_title
+  first_title=$(jq -r '.virtual_cls[0].title' "$SPEC_FILE")
+
+  git commit -m "$first_title
+
+Squashed from virtual CLs:
+$titles"
+
+  echo "Squashed into: $(git log -1 --oneline)"
+  echo ""
+  echo "Now you can: git vcl push"
 }
 
 cmd_validate() {
@@ -530,6 +689,8 @@ require_jq
 
 case "${1:-}" in
   init)     cmd_init ;;
+  import)   shift; cmd_import "$@" ;;
+  squash)   cmd_squash ;;
   validate) cmd_validate ;;
   log)      cmd_log ;;
   push)     cmd_push "${2:-}" ;;
