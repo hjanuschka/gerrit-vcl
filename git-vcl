@@ -271,9 +271,49 @@ which files belong to each virtual CL."
   echo ""
   echo "Generated $SPEC_FILE with ${#branches[@]} virtual CLs."
   echo ""
-  echo "Next steps:"
-  echo "  1. Squash branches into one commit: git vcl squash"
-  echo "  2. Or just use as-is: git vcl push"
+
+  # Offer to create a working branch with squashed commit
+  local tip_branch="${branches[-1]}"
+  local default_name="vcl/$(echo "$tip_branch" | sed 's|feature/||; s|/|-|g')"
+
+  echo "Create a working branch with all changes squashed into one commit?"
+  echo "  Branch name [$default_name]: "
+  read -r branch_name
+  branch_name="${branch_name:-$default_name}"
+
+  if [[ -n "$branch_name" ]]; then
+    local base
+    base=$(get_merge_base "$upstream")
+
+    # Create new branch from tip, then squash
+    git checkout -q -b "$branch_name" "$tip_branch"
+    cp "$SPEC_FILE" /tmp/_vcl_spec_backup.json
+    git reset --soft "$base"
+
+    local titles
+    titles=$(jq -r '.virtual_cls[].title' /tmp/_vcl_spec_backup.json | sed 's/^/- /')
+    local first_title
+    first_title=$(jq -r '.virtual_cls[0].title' /tmp/_vcl_spec_backup.json)
+
+    git commit -m "$first_title
+
+Contains:
+$titles
+
+Change-Id: $base_change_id"
+
+    # Restore the spec file
+    cp /tmp/_vcl_spec_backup.json "$SPEC_FILE"
+    rm -f /tmp/_vcl_spec_backup.json
+
+    echo ""
+    echo "Created branch '$branch_name' with 1 squashed commit:"
+    echo "  $(git log -1 --oneline)"
+    echo ""
+    echo "Original branches untouched: ${branches[*]}"
+    echo ""
+    echo "Next: git vcl push"
+  fi
 }
 
 cmd_squash() {
